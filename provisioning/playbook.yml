@@ -1,0 +1,178 @@
+- name: Configure restricted Wazuh network connectivity
+  hosts: man
+  become: true
+  gather_facts: true
+
+  vars:
+    wazuh_manager_address: "10.10.1.17"
+    wazuh_allowed_ports:
+      - "1514"
+      - "1515"
+    sandbox_ingress_interface: "ens5"
+
+  tasks:
+    - name: Identify outgoing interface towards Wazuh Manager
+      ansible.builtin.command:
+        cmd: "ip -4 route get {{ wazuh_manager_address }}"
+      register: wazuh_route
+      changed_when: false
+
+    - name: Identify Wazuh outgoing interface
+      ansible.builtin.set_fact:
+        wazuh_out_interface: "{{ wazuh_route.stdout | regex_search('(?<=dev )[^ ]+') }}"
+
+    - name: Validate network interfaces
+      ansible.builtin.assert:
+        that:
+          - sandbox_ingress_interface in ansible_interfaces
+          - wazuh_out_interface in ansible_interfaces
+          - sandbox_ingress_interface != wazuh_out_interface
+          - ansible_facts.default_ipv4.interface == wazuh_out_interface
+
+    - name: Allow restricted Wazuh communication
+      ansible.builtin.iptables:
+        table: filter
+        chain: FORWARD
+        action: insert
+        rule_num: 1
+        in_interface: "{{ sandbox_ingress_interface }}"
+        out_interface: "{{ wazuh_out_interface }}"
+        destination: "{{ wazuh_manager_address }}/32"
+        protocol: tcp
+        destination_port: "{{ item }}"
+        ctstate:
+          - NEW
+          - ESTABLISHED
+        jump: ACCEPT
+        comment: "MCTE restricted Wazuh connectivity"
+        state: present
+      loop: "{{ wazuh_allowed_ports }}"
+
+    - name: Allow established Wazuh response traffic
+      ansible.builtin.iptables:
+        table: filter
+        chain: FORWARD
+        action: insert
+        rule_num: 1
+        in_interface: "{{ wazuh_out_interface }}"
+        out_interface: "{{ sandbox_ingress_interface }}"
+        source: "{{ wazuh_manager_address }}/32"
+        protocol: tcp
+        source_port: "{{ item }}"
+        ctstate:
+          - ESTABLISHED
+        jump: ACCEPT
+        comment: "MCTE Wazuh response traffic"
+        state: present
+      loop: "{{ wazuh_allowed_ports }}"
+
+# Windows over SSH. gather_facts stays off: fact gathering fails on Windows SSH.
+- name: Configure MCTE Windows-FileServer VM
+  hosts: mcte-windows
+  gather_facts: false
+
+  vars:
+    wazuh_manager_address: "10.10.1.17"
+    mcte_team: "Blue"
+    mcte_arena_id: "ARENA-TEST-001"
+    mcte_sandbox_id: "SANDBOX-WINDOWS_FILESERVER-001"
+    mcte_exercise_id: "EXERCISE-TEST-001"
+    mcte_vm_id: "{{ inventory_hostname }}"
+    ansible_shell_type: powershell
+
+  tasks:
+    - name: Point the Windows agent at the manager, enroll, and apply MCTE labels
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'Continue'
+        $mgr = '{{ wazuh_manager_address }}'
+        $conf = 'C:\Program Files (x86)\ossec-agent\ossec.conf'
+        $keys = 'C:\Program Files (x86)\ossec-agent\client.keys'
+        $auth = 'C:\Program Files (x86)\ossec-agent\agent-auth.exe'
+        if (-not (Test-Path $conf)) { throw "ossec.conf missing" }
+
+        $raw = Get-Content $conf -Raw
+        $raw = [regex]::Replace($raw, '<address>.*?</address>', "<address>$mgr</address>")
+        $raw = [regex]::Replace($raw, '(?s)\s*<!-- BEGIN MCTE VM IDENTITY -->.*?<!-- END MCTE VM IDENTITY -->\s*', "`r`n")
+        $raw = [regex]::Replace($raw, '(?s)\s*<!-- BEGIN MCTE FILE LOGS -->.*?<!-- END MCTE FILE LOGS -->\s*', "`r`n")
+        $labels = @"
+        <!-- BEGIN MCTE VM IDENTITY -->
+        <labels>
+          <label key="team">{{ mcte_team }}</label>
+          <label key="arena_id">{{ mcte_arena_id }}</label>
+          <label key="sandbox_id">{{ mcte_sandbox_id }}</label>
+          <label key="exercise_id">{{ mcte_exercise_id }}</label>
+          <label key="vm_id">{{ mcte_vm_id }}</label>
+        </labels>
+        <!-- END MCTE VM IDENTITY -->
+        <!-- BEGIN MCTE FILE LOGS -->
+        <localfile>
+          <log_format>eventchannel</log_format>
+          <location>Microsoft-Windows-SMBServer/Security</location>
+        </localfile>
+        <localfile>
+          <log_format>eventchannel</log_format>
+          <location>Microsoft-Windows-SMBServer/Operational</location>
+        </localfile>
+        <!-- END MCTE FILE LOGS -->
+        "@
+        if ($raw -notmatch '</ossec_config>') { throw 'ossec.conf missing closing tag' }
+        $raw = $raw -replace '</ossec_config>', ($labels + "`r`n</ossec_config>")
+        Set-Content -Path $conf -Value $raw -Encoding utf8
+        (Select-String -Path $conf -Pattern '<address>').Line
+
+        New-Item -ItemType Directory -Force -Path 'C:\ProgramData\mcte' | Out-Null
+        @{
+          team = '{{ mcte_team }}'
+          arena_id = '{{ mcte_arena_id }}'
+          sandbox_id = '{{ mcte_sandbox_id }}'
+          exercise_id = '{{ mcte_exercise_id }}'
+          vm_id = '{{ mcte_vm_id }}'
+          hostname = $env:COMPUTERNAME
+        } | ConvertTo-Json | Set-Content -Path 'C:\ProgramData\mcte\vm-identity.json' -Encoding utf8
+
+        Stop-Service WazuhSvc -ErrorAction SilentlyContinue
+        $needReg = (-not (Test-Path $keys)) -or ((Get-Item $keys -ErrorAction SilentlyContinue).Length -eq 0)
+        if ($needReg -and (Test-Path $auth)) {
+          $name = '{{ inventory_hostname }}'
+          & $auth -m $mgr -p 1515 -A $name
+          "agent-auth exit=$LASTEXITCODE name=$name"
+        } else {
+          "registration skipped needReg=$needReg"
+        }
+        Set-Service WazuhSvc -StartupType Automatic
+        Start-Service WazuhSvc
+        Start-Sleep -Seconds 15
+        "service=" + (Get-Service WazuhSvc).Status
+        "keys=" + (Test-Path $keys)
+      register: win_state
+      changed_when: false
+
+    - name: Generate file access activity for investigation
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'Continue'
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+        Set-Content -Path "C:\Shares\Public\exercise-$stamp.txt" -Value "public write from provisioning" -Encoding utf8
+        $denied = $false
+        try {
+          Get-Content -Path 'C:\Shares\Finance\payroll-export.csv' -ErrorAction Stop | Out-Null
+        } catch {
+          $denied = $true
+        }
+        try {
+          icacls 'C:\Shares\HR\staff-roster.txt' | Out-Null
+        } catch {}
+        "public_write=exercise-$stamp.txt"
+        "finance_read_as_administrator=attempted"
+        "shares=" + ((Get-SmbShare | Where-Object { $_.Name -in @('Public','Finance','HR','Restricted') }).Name -join ',')
+        Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4663, 4656, 4670, 5140, 5145; StartTime = (Get-Date).AddMinutes(-10) } -MaxEvents 8 -ErrorAction SilentlyContinue |
+          ForEach-Object { "event=$($_.Id) time=$($_.TimeCreated.ToUniversalTime().ToString('o'))" }
+      register: file_activity
+      changed_when: false
+
+    - name: Show the Windows agent state
+      ansible.builtin.debug:
+        msg: "{{ win_state.stdout_lines | default(['no output']) }}"
+
+    - name: Show the file access activity
+      ansible.builtin.debug:
+        msg: "{{ file_activity.stdout_lines | default(['no output']) }}"
